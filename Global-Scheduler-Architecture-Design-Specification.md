@@ -167,6 +167,126 @@ In the future, we may explore whether this two-level architecture may flatten in
 
 The following table describes each component/subsystem in the Global Scheduling Architecture.
 
+<table>
+  <tr>
+    <th>Subsystem or Component</th>
+    <th>Description</th>
+    <th>Roles and Responsibilities</th>
+  </tr>
+  
+  <tr>
+    <td>API Server</td>
+    <td>
+    	API server exposes VM/Container CRUD APIs to clients, who use the Global Scheduler Service to request/read/update/delete VM/Container resource
+    </td>
+    <td>
+      <li>Receive, authenticate, authorize and validate API request and perform various admission controls</li>
+      <li>Perform data transformation and persist VM/Container information in Database cluster</li>
+      <li>Act as a proxy between the Request Distributor and the Database cluster, e.g., watch for VM request addition to DB and inform Request Distributor of this new VM request</li>
+      <li>Support multiple API Server partitions for scalability</li>
+      <li>The API Server design will reuse existing K8S declaration-based API server design and leverage Arktos API server scalability and multi-tenancy design/implementation</li>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>Data Store for Static VM/Container Info, Scheduling Policy Info, Cluster’s Geolocation/Region/AZ  </td>
+    <td>Distributed database to store the VM/Container request profile and states, scheduling policy, each cluster’s geolocation, region, AZ, supported VM flavor list. ETCD will be used for its consistency, persistency, and high availability. ETCD serves as the distributed, high availabe, multi-version data store with strong consistency,  as well as messaging and/or eventing machanism for the system, i.e., when a key value changed, it delivers the changes to components which “watch” the change events for the key.</td>
+    <td>
+      <li>Distribute data store for high availability</li>
+      <li>Support Data Persistency</li>
+      <li>Support both strong and eventual data consistency</li>
+      <li>Support multiple partitions for scalability</li>
+      <li>Notify object changes to API server which will notify the VM/Container Request Distributor component</li>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>Dynamic Cluster Resource Info Cache</td>
+    <td>Distributed database cache to store the Cluster’s available resource capacity. Since this information changes dynamically and will be collected periodically, there is no need to persist this information. Either ETCD Cache or Ignite satisfies our need for scalability, high availability, and cache performance<br><br>Each Global Scheduler partition’s workload, geolocation tag, and profile tags are also saved in this DB cache</td>
+    <td>
+      <li>Distribute data store for scalability and high availability</li>
+      <li>Support cache data store for high performance</li>
+      <li>Support fast read operation</li>
+      <li>Support eventual data consistency</li>
+      <li>Notify object changes to API server which will notify the VM/Container Request Distributor</li>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>VM/Container Request Distributor</td>
+    <td>The Distributor tags each incoming VM/Container request based on its specification of geolocation/region/AZ and resource profile. It then assigns a Home Global Scheduler to it based on tag matching (each Global Scheduler is also tagged based on its assigned geolocations/regions/AZs and resource profiles supported by those geolocation/regions/AZs). If there are two or more matching Global Schedulers, the Distributor assigns a Global Scheduler that has the lowest load to it.</td>
+    <td>
+      <li>Register with API server to get notification of new or changes of VM/Container object</li>
+      <li>Distribute the VM/Container scheduling requests to an appropriate Home Global Scheduler</li>
+      <li>Support multiple partitions for scalability. If multiple partitions are needed, incoming requests from the API servers will be load balanced to those Distributor partitions. That is, each Distributor will be connected to a subset of API Servers and will handle a subset of incoming requests</li>
+      <li>Each Distributor is connected to all Global Schedulers and will distribute an incoming VM/Container request to a Home Global Scheduler based on tag matching</li>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>Dynamic Partition Mapper</td>
+    <td>The Mapper monitors the workload on each Global Scheduler and dynamically adjust each Global Scheduler’s assigned  geolocations/regions/AZs and corresponding resource profile tags.</td>
+    <td>
+      <li>Determine the set of geolocations/regions/AZs each Global Scheduler is associated with</li>
+      <li>Construct the corresponding resource profile tags for each Global Scheduler</li>
+      <li>Monitor the workload of all the Global Schedulers</li>
+      <li>Dynamically adjust the assignment of geolocations/regions/AZs and corresponding profile tags to avoid overloading any single Global Scheduler</li>
+      <li>Update each Global Scheduler’s workload, geolocation, resource profile tags in the DB cache</li>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>Global Scheduler</td>
+    <td>The Global Scheduler runs the scheduling algorithm to select the best cluster for the incoming VM/Container Request. The operation consists of two steps. The first step is filtering, which filters out clusters which do not meet the VM/Container’s geolocation requirement, resource requirement, other constraints etc.. The first step produces a candidate list of Clusters. The second step is ranking, which applies a weighted multi-dimension optimization algorithm to score each cluster in the candidate list and select the cluster with the highest score.</td>
+    <td>
+      <li>Accept scheduling requests of VM/Container submitted from the Scheduling Request Distributor</li>
+      <li>Run the scheduling algorithm to select the best cluster</li>
+      <li>Send the VM/Container Request to the selected cluster which will schedule/select a best node to run the VM/Container and provision related network and storage resources</li>
+      <li>Update Data Store with the scheduling result</li>
+      <li>Update the selected cluster’s allocable capacity in the Data Store</li>
+      <li>Internally maintain and manage short run queues of VMs/Containers to be scheduled as well as short run queues of scheduling decision</li>
+      <li>Manage re-scheduling in case of scheduling failure response from the cluster scheduler</li>
+      <li>Support multiple schedulers running concurrently to meet the scalability and latency requirement</li>
+    </td>
+  </tr>
+    
+  <tr>
+    <td>Cluster Resource Collector</td>
+    <td>Collect and Construct the cluster level resource information every few seconds and sends them to the Data Store which will cache the Info</td>
+    <td>
+      <li>Collect allocable capacity information from each cluster in a timely manner</li>
+      <li>Handle the interaction with the underlying Cluster Platform, such as Openstack platform, K8S platform, Arktos platform</li>
+      <li>Support multiple partitions with each partition handling a group of clusters</li>
+      <li>Resource Data Structure design must meet the high query/update frequency and the low latency requirement</li>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>Flow Monitor</td>
+    <td>Some VM may host applications that involve a lot of interactions with the end-users. Fast response and high throughput are critical requirements for such applications. The VM that hosts such an application needs to be placed near the application’s end-user traffic. This Flow Monitor monitors each VM’s application flow volume, derive the application flow’s origins. It then analyzes the information and determines whether there is a need to migrate the VM to another location or to scale out more VMs to support the application flow.</td>
+    <td>
+      <li>Monitor each VM’s application flow volume</li>
+      <li>Retrieve the application flow’s origins based on their source IPs</li>
+      <li>Analyzes the application flow’s geolocation and volume information to determine whether there is a need to migrate the VM to another location or to scale out more VMs to support the application flow</li>
+      <li>Determine the number of new VMs that need to be created to serve the application traffic flow</li>
+      <li>Send migration instruction to the Migration Manager for VM migration or send scale-out/in instruction to the VM Horizontal Auto Scaler for auto-scaling out/in</li>
+    </td>
+  </tr>
+  
+  <tr>
+    <td>Migration Manager</td>
+    <td>Manages the migration of VM from one geolocation to another geolocation</td>
+    <td></td>
+  </tr>
+  
+  <tr>
+    <td>VM/Container<br>Horizontal Auto Scaler</td>
+    <td>Manage the interaction with the API server to scale out/in VMs to meet the application traffic flow capacity</td>
+    <td></td>
+  </tr>
+  
+</table>
+
 ## 2.5 Key Global Scheduler Mechanism Design
 
 ### 2.5.1 Shared State Lock-Free Optimistic Concurrent Scheduling Operation
